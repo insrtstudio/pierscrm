@@ -128,6 +128,8 @@ pub fn migrate(conn: &Connection) {
             notes       TEXT
         );",
     );
+    // A cover letter (PDF) sent along with the CV.
+    let _ = conn.execute("ALTER TABLE job_applications ADD COLUMN letter_path TEXT", []);
     // Last time the opening was seen still open.
     let _ = conn.execute("ALTER TABLE job_posts ADD COLUMN checked_at TEXT", []);
     // Once: lines read before the app looked at dates are read again, and
@@ -296,6 +298,8 @@ pub struct JobDetail {
 pub struct ApplicationView {
     pub state: String,
     pub cv_path: Option<String>,
+    /// A cover letter attached next to the CV, when there is one.
+    pub letter_path: Option<String>,
     pub cv: Option<serde_json::Value>,
     pub cv_warnings: Vec<String>,
     pub ats: Option<serde_json::Value>,
@@ -315,12 +319,13 @@ pub(crate) fn detail(conn: &Connection, id: i64) -> Result<JobDetail, String> {
         .map_err(|e| e.to_string())?;
     let application = conn
         .query_row(
-            "SELECT state, cv_path, cv_json, cv_warnings, ats, subject, body, followup_body FROM job_applications WHERE post_id = ?1",
+            "SELECT state, cv_path, cv_json, cv_warnings, ats, subject, body, followup_body, letter_path FROM job_applications WHERE post_id = ?1",
             params![id],
             |r| {
                 Ok(ApplicationView {
                     state: r.get(0)?,
                     cv_path: r.get(1)?,
+                    letter_path: r.get(8)?,
                     cv: json(r.get(2)?),
                     cv_warnings: json(r.get(3)?).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
                     ats: json(r.get(4)?),

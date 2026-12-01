@@ -240,9 +240,9 @@ fn mark_applied(conn: &Connection, id: i64, due: &str) {
 }
 
 pub fn send(pool: &crate::db::DbPool, id: i64, to: &str, subject: &str, body: &str) -> Result<SendResult, String> {
-    let (state, cv_path): (String, Option<String>) = {
+    let (state, cv_path, letter_path): (String, Option<String>, Option<String>) = {
         let conn = pool.get().map_err(|e| e.to_string())?;
-        conn.query_row("SELECT state, cv_path FROM job_applications WHERE post_id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        conn.query_row("SELECT state, cv_path, letter_path FROM job_applications WHERE post_id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or("Candidature non préparée.")?
@@ -256,7 +256,14 @@ pub fn send(pool: &crate::db::DbPool, id: i64, to: &str, subject: &str, body: &s
     let path = cv_path.ok_or("CV non généré : impossible d'envoyer sans pièce jointe.")?;
     let bytes = std::fs::read(&path).map_err(|e| format!("CV introuvable ({path}) : {e}"))?;
     let name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("CV.pdf").to_string();
-    let (res, email_id, message_id) = email::send_personal(pool, to, subject.trim(), body.trim(), None, &[(name, bytes)])?;
+    let mut files = vec![(name, bytes)];
+    // A letter announced on the card leaves with the CV or nothing leaves.
+    if let Some(letter) = letter_path.filter(|l| !l.trim().is_empty()) {
+        let bytes = std::fs::read(&letter).map_err(|e| format!("Lettre introuvable ({letter}) : {e}"))?;
+        let name = Path::new(&letter).file_name().and_then(|n| n.to_str()).unwrap_or("Lettre.pdf").to_string();
+        files.push((name, bytes));
+    }
+    let (res, email_id, message_id) = email::send_personal(pool, to, subject.trim(), body.trim(), None, &files)?;
     if res.ok {
         let conn = pool.get().map_err(|e| e.to_string())?;
         let due = due_date(&conn);
@@ -270,6 +277,38 @@ pub fn send(pool: &crate::db::DbPool, id: i64, to: &str, subject: &str, body: &s
         mark_applied(&conn, id, &due);
     }
     Ok(res)
+}
+
+/// Attach a cover letter (a PDF picked by the user) to a draft, or remove it
+/// with `None`. The file is copied next to the CV so the card keeps it.
+pub fn set_letter(conn: &Connection, dir: &Path, id: i64, source: Option<&Path>) -> Result<(), String> {
+    let state: String = conn
+        .query_row("SELECT state FROM job_applications WHERE post_id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or("Candidature non préparée.")?;
+    if state != "draft" {
+        return Err("Candidature déjà partie.".into());
+    }
+    let stored = match source {
+        None => None,
+        Some(src) => {
+            let bytes = std::fs::read(src).map_err(|e| format!("Lettre illisible : {e}"))?;
+            if !bytes.starts_with(b"%PDF") {
+                return Err("La lettre doit être un PDF.".into());
+            }
+            let name = src.file_name().and_then(|n| n.to_str()).ok_or("Nom de fichier illisible.")?;
+            let folder = dir.join(id.to_string());
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let dest = folder.join(name);
+            if dest != src {
+                std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            }
+            Some(dest.display().to_string())
+        }
+    };
+    conn.execute("UPDATE job_applications SET letter_path = ?2 WHERE post_id = ?1", params![id, stored]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The application was filed by hand on a form: follow it like a sent one.
@@ -381,6 +420,12 @@ pub fn job_mark_applied(state: State<'_, AppState>, id: i64) -> Result<(), Strin
     mark_manual(&conn, id)
 }
 
+#[tauri::command(async)]
+pub fn job_set_letter(app: AppHandle, state: State<'_, AppState>, id: i64, path: Option<String>) -> Result<(), String> {
+    let conn = state.pool.get().map_err(|e| e.to_string())?;
+    set_letter(&conn, &jobs_dir(&app)?, id, path.as_deref().map(Path::new))
+}
+
 /// Open the generated CV (or show it in the Finder, to drag it into a form).
 #[tauri::command(async)]
 pub fn job_open_cv(state: State<'_, AppState>, id: i64, reveal: bool) -> Result<(), String> {
@@ -433,6 +478,29 @@ mod tests {
         let j = crate::commands::jobs::one(&conn, 1).unwrap();
         assert_eq!((j.status.as_str(), j.app_state.as_deref()), ("applied", Some("manual")));
         assert!(j.followup_due.is_some() && j.next_action_at == j.followup_due);
+    }
+
+    #[test]
+    fn a_letter_is_a_pdf_kept_with_the_draft_only() {
+        let conn = crate::commands::jobs::test_db();
+        conn.execute("INSERT INTO job_posts (source_key, title) VALUES ('k', 'Label Manager')", []).unwrap();
+        let dir = std::env::temp_dir().join(format!("piers-letter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pdf, txt) = (dir.join("Lettre.pdf"), dir.join("note.pdf"));
+        std::fs::write(&pdf, b"%PDF-1.4 letter").unwrap();
+        std::fs::write(&txt, b"not a pdf").unwrap();
+        assert!(set_letter(&conn, &dir, 1, Some(&pdf)).is_err(), "no application yet");
+        conn.execute("INSERT INTO job_applications (post_id, state) VALUES (1, 'draft')", []).unwrap();
+        assert!(set_letter(&conn, &dir, 1, Some(&txt)).is_err());
+        set_letter(&conn, &dir, 1, Some(&pdf)).unwrap();
+        let kept = crate::commands::jobs::detail(&conn, 1).unwrap().application.unwrap().letter_path.unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"%PDF-1.4 letter");
+        assert!(kept.ends_with("1/Lettre.pdf"));
+        set_letter(&conn, &dir, 1, None).unwrap();
+        assert!(crate::commands::jobs::detail(&conn, 1).unwrap().application.unwrap().letter_path.is_none());
+        conn.execute("UPDATE job_applications SET state = 'sent'", []).unwrap();
+        assert!(set_letter(&conn, &dir, 1, Some(&pdf)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

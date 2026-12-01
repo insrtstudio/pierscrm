@@ -95,6 +95,7 @@ export interface JobFit {
 export interface JobApplication {
   state: "draft" | "sent" | "manual";
   cv_path: string | null;
+  letter_path: string | null;
   cv_warnings: string[];
   ats: AtsReport | null;
   subject: string;
@@ -204,6 +205,7 @@ export const jobSend = (id: number, to: string, subject: string, body: string) =
 export const jobSendFollowup = (id: number, to: string, body: string) =>
   invoke<SendResult>("job_send_followup", { id, to, body });
 export const jobMarkApplied = (id: number) => invoke<void>("job_mark_applied", { id });
+export const jobSetLetter = (id: number, path: string | null) => invoke<void>("job_set_letter", { id, path });
 export const jobOpenCv = (id: number, reveal: boolean) => invoke<void>("job_open_cv", { id, reveal });
 export const jobsCheckPdf = (path: string, postId?: number | null) =>
   invoke<AtsReport>("jobs_check_pdf", { path, postId: postId ?? null });

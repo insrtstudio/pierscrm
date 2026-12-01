@@ -268,6 +268,7 @@ pub fn run() {
             commands::jobs::apply::job_send_followup,
             commands::jobs::apply::job_mark_applied,
             commands::jobs::apply::job_open_cv,
+            commands::jobs::apply::job_set_letter,
             commands::jobs::apply::jobs_check_pdf,
             commands::jobs::daily::jobs_run,
             commands::labels::label_demos_list,

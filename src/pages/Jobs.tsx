@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Trash2,
   X,
+  Paperclip,
 } from "lucide-react";
 import { EmptyState, ErrorState, Loader, PageHeader, Segmented, TabbedPage } from "../components/Layout";
 import { Field, Modal, errorMessage, useConfirm, useToast } from "../components/ui";
@@ -36,6 +37,7 @@ import {
   jobSave,
   jobSaveDraft,
   jobSend,
+  jobSetLetter,
   jobSendFollowup,
   jobSetStatus,
   jobsBoard,
@@ -542,6 +544,10 @@ function JobModal({ id, sender, onClose }: { id: number; sender: string | null; 
       setBusy(null);
     }
   };
+  const pickLetter = async () => {
+    const path = await pickFile({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+    if (typeof path === "string") act("letter", () => jobSetLetter(id, path), t("jobs.app.letter_added"));
+  };
   if (!d) {
     return (
       <Modal open onClose={onClose} title="…" width="max-w-4xl">
@@ -699,6 +705,29 @@ function JobModal({ id, sender, onClose }: { id: number; sender: string | null; 
                 </div>
               ) : (
                 app.state === "draft" && <p className="text-[13px] text-danger">{t("jobs.app.no_cv")}</p>
+              )}
+              {(app.letter_path || app.state === "draft") && (
+                <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                  <Paperclip size={13} className="text-fg-subtle" />
+                  {app.letter_path ? (
+                    <span>
+                      <span className="text-fg-subtle">{t("jobs.app.letter")} : </span>
+                      {app.letter_path.split("/").pop()}
+                    </span>
+                  ) : (
+                    <span className="text-fg-subtle">{t("jobs.app.no_letter")}</span>
+                  )}
+                  {app.state === "draft" && (
+                    <button className="btn-ghost text-xs" disabled={!!busy} onClick={pickLetter}>
+                      {t(app.letter_path ? "jobs.app.letter_change" : "jobs.app.letter_add")}
+                    </button>
+                  )}
+                  {app.state === "draft" && app.letter_path && (
+                    <button className="btn-ghost text-xs" disabled={!!busy} onClick={() => act("letter", () => jobSetLetter(j.id, null), t("jobs.app.letter_removed"))}>
+                      {t("jobs.app.letter_remove")}
+                    </button>
+                  )}
+                </div>
               )}
               {app.ats && <AtsPanel report={app.ats} t={t} />}
               {app.cv_warnings.length > 0 && (
