@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import clsx from "clsx";
 import {
@@ -32,7 +33,8 @@ import {
   CAMPAIGN_KINDS,
   CARD_KINDS,
   COLS,
-  META_FIELDS,
+  SHEET,
+  SHEET_GROUPS,
   cardAdd,
   cardDelete,
   cardDetail,
@@ -44,11 +46,13 @@ import {
   instaLogin,
   instaQueue,
   instaTest,
-  metaMissing,
+  issuesOf,
   releaseDelete,
   releaseSave,
   releaseValidate,
   releasesBoard,
+  sheetDefaults,
+  sheetProbe,
   targetSave,
   targetsMark,
   type Board,
@@ -56,6 +60,7 @@ import {
   type CardData,
   type CardKind,
   type Col,
+  type Issue,
   type Release,
   type ReleaseProgress,
   type Target,
@@ -67,6 +72,60 @@ import {
 type T = (k: string, o?: Record<string, unknown>) => string;
 
 const isCampaign = (k: CardKind) => CAMPAIGN_KINDS.includes(k);
+
+/// The board as last loaded: cards and pop-ups read the health of their release from it.
+const BoardCtx = createContext<Board | null>(null);
+
+const CENTRAL = "https://cms.ingrooves.com/cms/Submission";
+
+/// One line per problem: every missing field of the sheet counts as a single one.
+function problems(issues: Issue[]): Issue[] {
+  const missing = issues.filter((i) => i.code === "missing");
+  const rest = issues.filter((i) => i.code !== "missing");
+  if (!missing.length) return rest;
+  const one: Issue = { code: "missing_n", level: 1, field: missing[0].field, detail: null, n: missing.length, date: null };
+  const at = rest.findIndex((i) => i.level < 1);
+  return at < 0 ? [...rest, one] : [...rest.slice(0, at), one, ...rest.slice(at)];
+}
+
+function issueText(i: Issue, t: T): string {
+  return t(`releases.issue.${i.code}`, {
+    detail: i.detail ?? "",
+    count: i.n ?? 0,
+    date: i.date ? formatDate(i.date) : "",
+    field: i.field ? t(`releases.meta.${i.field}`) : "",
+  });
+}
+
+const issueTone = (level: number) => (level >= 2 ? "text-danger" : level === 1 ? "text-accent-2" : "text-fg-subtle");
+
+/// Which card deals with a problem.
+function issueCard(i: Issue): CardKind | null {
+  if (i.field || i.code === "missing_n") return "meta";
+  if (i.code.startsWith("submit_")) return "distri";
+  if (i.code === "pitch_late") return "pitch";
+  return null;
+}
+
+/// "wav|44100|24|2|366|pcm" reads "WAV · 44,1 kHz · 24 bits · stéréo · 6:06".
+function fileSummary(info: string | undefined, t: T): string {
+  const p = (info ?? "").split("|");
+  if (p.length >= 6) {
+    if (p[5] === "lossy") return p[0].toUpperCase();
+    const secs = Number(p[4]);
+    return [
+      p[0].toUpperCase(),
+      `${(Number(p[1]) / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} kHz`,
+      `${p[2]} bits${p[5] === "float" ? ` (${t("releases.sheet.float")})` : ""}`,
+      p[3] === "2" ? t("releases.sheet.stereo") : p[3] === "1" ? t("releases.sheet.mono") : `${p[3]} ch`,
+      secs > 0 ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (p.length >= 4) return [p[0].toUpperCase(), Number(p[1]) > 0 ? `${p[1]} x ${p[2]} px` : ""].filter(Boolean).join(" · ");
+  return "";
+}
 const openExt = (url?: string | null) => url && openUrl(url).catch(() => {});
 
 export function ReleasesSection() {
@@ -130,7 +189,13 @@ function Desk({ view }: { view: "board" | "agenda" }) {
   const release = b.releases.find((r) => r.id === releaseId) ?? null;
   const cards = b.cards.filter((c) => !release || c.release_id === release.id);
 
+  const openKind = (rid: number, kind: CardKind | null) => {
+    const c = kind && b.cards.find((x) => x.release_id === rid && x.kind === kind);
+    if (c) setOpenCard(c.id);
+  };
+
   return (
+    <BoardCtx.Provider value={b}>
     <div className="px-page py-5">
       <PageHeader
         title={t("nav.releases")}
@@ -165,6 +230,7 @@ function Desk({ view }: { view: "board" | "agenda" }) {
                 label={r.name}
                 hint={r.release_date ? formatDate(r.release_date) : t("releases.to_validate")}
                 warn={!r.release_date}
+                alert={issuesOf(b, r.id).some((i) => i.level >= 2)}
               />
             ))}
           </div>
@@ -194,6 +260,12 @@ function Desk({ view }: { view: "board" | "agenda" }) {
                 <Trash2 size={12} /> {t("releases.delete")}
               </button>
             </div>
+          )}
+
+          {release ? (
+            <HealthBar key={release.id} issues={issuesOf(b, release.id)} dated={!!release.release_date} t={t} onOpen={(i) => openKind(release.id, issueCard(i))} />
+          ) : (
+            <HealthList board={b} t={t} onPick={setReleaseId} />
           )}
 
           <InstaBar board={b} t={t} run={run} />
@@ -248,12 +320,84 @@ function Desk({ view }: { view: "board" | "agenda" }) {
       )}
       {openCard != null && <CardModal id={openCard} busy={progress?.card_id === openCard ? progress : null} t={t} onClose={() => setOpenCard(null)} />}
     </div>
+    </BoardCtx.Provider>
   );
 }
 
 // ---------------- Small pieces ----------------
 
-function Chip({ active, onClick, label, hint, warn }: { active: boolean; onClick: () => void; label: string; hint?: string; warn?: boolean }) {
+/// What stands in the way of the release shown: the main problem, the others on demand.
+function HealthBar({ issues, dated, t, onOpen }: { issues: Issue[]; dated: boolean; t: T; onOpen: (i: Issue) => void }) {
+  const [all, setAll] = useState(false);
+  const list = problems(issues);
+  if (!dated) return null;
+  if (!list.length) {
+    return (
+      <div className="mb-4 flex items-center gap-2 text-[12.5px] text-ok">
+        <Check size={13} /> {t("releases.health.clear")}
+      </div>
+    );
+  }
+  const top = list[0];
+  const tone = top.level >= 2 ? "border-danger/40 bg-danger/[0.05]" : top.level === 1 ? "border-accent-2/40 bg-accent-2/[0.06]" : "border-border bg-surface";
+  const line = (i: Issue, main: boolean) => {
+    const target = issueCard(i);
+    return (
+      <div key={`${i.code}-${i.field ?? ""}-${i.detail ?? ""}`} className="flex items-start gap-2">
+        <span className={clsx("mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-current", issueTone(i.level))} />
+        <span className={clsx("min-w-0 flex-1", main ? "text-sm font-medium text-fg" : "text-[13px] text-fg-subtle")}>{issueText(i, t)}</span>
+        {target && (
+          <button className="btn-ghost h-6 shrink-0 px-2.5 text-[11.5px]" onClick={() => onOpen(i)}>
+            {t(`releases.health.open_${target}`)}
+          </button>
+        )}
+      </div>
+    );
+  };
+  return (
+    <div className={clsx("mb-4 rounded-xl border px-4 py-3", tone)}>
+      <div className="eyebrow mb-1.5 flex items-center gap-2">
+        <AlertTriangle size={12} className={issueTone(top.level)} />
+        {t(top.level >= 1 ? "releases.health.main" : "releases.health.advice")}
+        <span className="flex-1" />
+        {list.length > 1 && (
+          <button className="normal-case tracking-normal text-fg-subtle hover:text-fg hover:underline" onClick={() => setAll(!all)}>
+            {all ? t("releases.health.less") : t("releases.health.more", { count: list.length - 1 })}
+          </button>
+        )}
+      </div>
+      <div className="space-y-1.5">
+        {line(top, true)}
+        {all && list.slice(1).map((i) => line(i, false))}
+      </div>
+    </div>
+  );
+}
+
+/// With every release on screen: the main problem of each one that has one.
+function HealthList({ board: b, t, onPick }: { board: Board; t: T; onPick: (id: number) => void }) {
+  const rows = b.releases
+    .map((r) => ({ r, top: problems(issuesOf(b, r.id))[0] }))
+    .filter((x) => x.top && x.top.level >= 1)
+    .sort((x, y) => y.top.level - x.top.level);
+  if (!rows.length) return null;
+  return (
+    <div className="mb-4 rounded-xl border border-border bg-surface px-4 py-3">
+      <div className="eyebrow mb-1.5">{t("releases.health.per_release")}</div>
+      <div className="space-y-1">
+        {rows.map(({ r, top }) => (
+          <button key={r.id} className="flex w-full items-start gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-fg/[0.03]" onClick={() => onPick(r.id)}>
+            <span className={clsx("mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-current", issueTone(top.level))} />
+            <span className="shrink-0 text-[13px] font-medium">{r.name}</span>
+            <span className="min-w-0 flex-1 text-[13px] text-fg-subtle">{issueText(top, t)}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Chip({ active, onClick, label, hint, warn, alert }: { active: boolean; onClick: () => void; label: string; hint?: string; warn?: boolean; alert?: boolean }) {
   return (
     <button
       onClick={onClick}
@@ -262,6 +406,7 @@ function Chip({ active, onClick, label, hint, warn }: { active: boolean; onClick
         active ? "border-fg bg-fg text-bg" : "border-border bg-surface text-fg hover:border-fg"
       )}
     >
+      {alert && <span className="h-1.5 w-1.5 rounded-full bg-danger" />}
       <span className="font-medium">{label}</span>
       {hint && <span className={clsx("text-[11.5px]", active ? "opacity-70" : warn ? "text-accent-2" : "text-fg-subtle")}>{hint}</span>}
     </button>
@@ -341,7 +486,7 @@ function InstaBar({ board: b, t, run }: { board: Board; t: T; run: (p: Promise<u
   );
 }
 
-function cardNote(c: Card, t: T): { text: string; tone: string } | null {
+function cardNote(c: Card, t: T, board: Board | null): { text: string; tone: string } | null {
   if (isCampaign(c.kind)) {
     if (c.drafts > 0) return { text: t("releases.note.drafts", { count: c.drafts }), tone: "bg-accent-2/15 text-accent-2" };
     if (c.followups_due > 0) return { text: t("releases.note.followups", { count: c.followups_due }), tone: "bg-accent-2/15 text-accent-2" };
@@ -351,7 +496,10 @@ function cardNote(c: Card, t: T): { text: string; tone: string } | null {
     return { text: t("releases.note.searching"), tone: "bg-fg/[0.07] text-fg-subtle" };
   }
   if (c.kind === "meta") {
-    const n = metaMissing(c.data);
+    const issues = (board ? issuesOf(board, c.release_id) : []).filter((i) => i.field && i.level >= 1);
+    const wrong = issues.filter((i) => i.level >= 2).length;
+    if (wrong > 0) return { text: t("releases.note.wrong", { count: wrong }), tone: "bg-danger/15 text-danger" };
+    const n = issues.length;
     return n > 0 ? { text: t("releases.note.missing", { count: n }), tone: "bg-accent-2/15 text-accent-2" } : { text: t("releases.note.complete"), tone: "bg-ok/15 text-ok" };
   }
   const steps = c.data.checklist ?? [];
@@ -362,7 +510,7 @@ function cardNote(c: Card, t: T): { text: string; tone: string } | null {
 
 function CardTile({ card: c, single, compact, t, onOpen }: { card: Card; single: boolean; compact?: boolean; t: T; onOpen: () => void }) {
   const late = c.col !== "done" && c.due_date < today();
-  const note = cardNote(c, t);
+  const note = cardNote(c, t, useContext(BoardCtx));
   return (
     <button
       draggable
@@ -740,7 +888,7 @@ function CardModal({ id, busy, t, onClose }: { id: number; busy: ReleaseProgress
     <Modal
       open
       onClose={onClose}
-      width={d && isCampaign(d.card.kind) ? "max-w-4xl" : "max-w-2xl"}
+      width={d && isCampaign(d.card.kind) ? "max-w-4xl" : d?.card.kind === "meta" ? "max-w-3xl" : "max-w-2xl"}
       title={d ? <span>{d.card.title} <span className="text-fg-subtle">· {d.release.name}</span></span> : undefined}
     >
       {!d ? (
@@ -789,48 +937,146 @@ type Run = (p: Promise<unknown>) => void;
 
 function MetaBody({ card, t, run }: { card: Card; t: T; run: Run }) {
   const toast = useToast();
+  const board = useContext(BoardCtx);
   const [fields, setFields] = useState<Record<string, string>>(card.data.fields ?? {});
+  const required = board?.sheet_required ?? [];
+  const issues = (board ? issuesOf(board, card.release_id) : []).filter((i) => i.field);
+  const missingIn = (f: Record<string, string>) => required.filter((k) => !(f[k] ?? "").trim()).length;
+  const missing = missingIn(fields);
+  const wrong = issues.filter((i) => i.level >= 2).length;
   const save = (next: Record<string, string>) => {
-    const data: CardData = { ...card.data, fields: next };
-    const missing = metaMissing(data);
-    run(cardSetData(card.id, data, missing === 0 ? "done" : card.col === "todo" ? "doing" : card.col === "done" ? "doing" : undefined));
+    setFields(next);
+    const col: Col | undefined = missingIn(next) === 0 ? "done" : card.col === "todo" || card.col === "done" ? "doing" : undefined;
+    run(cardSetData(card.id, { ...card.data, fields: next }, col));
   };
-  const missing = metaMissing({ fields });
-  const sheet = META_FIELDS.map((f) => `${t(`releases.meta.${f.key}`)} : ${fields[f.key] ?? ""}`).join("\n");
+  const commit = (key: string) => (fields[key] ?? "") !== (card.data.fields?.[key] ?? "") && save(fields);
+  const fill = () =>
+    sheetDefaults(card.release_id)
+      .then((usual) => {
+        const next = { ...fields };
+        let n = 0;
+        for (const [k, v] of Object.entries(usual)) {
+          if (v && !(next[k] ?? "").trim()) {
+            next[k] = v;
+            n += 1;
+          }
+        }
+        if (n > 0) save(next);
+        toast(t("releases.sheet.filled", { count: n }), "ok");
+      })
+      .catch((e) => toast(errorMessage(e), "error"));
+  const pick = async (key: string) => {
+    const audio = key === "audio_file";
+    const path = await pickFile({
+      multiple: false,
+      filters: [audio ? { name: "Audio", extensions: ["wav", "aif", "aiff", "flac", "mp3", "m4a"] } : { name: "Image", extensions: ["jpg", "jpeg", "tif", "tiff", "png"] }],
+    });
+    if (typeof path !== "string") return;
+    const info = await sheetProbe(path).catch(() => "");
+    save({ ...fields, [key]: path, [audio ? "audio_info" : "cover_info"]: info });
+  };
+  const label = (key: string) => t(`releases.meta.${key}`);
+  const sheet = SHEET.filter((f) => f.kind !== "file")
+    .map((f) => `${label(f.key)} : ${f.key === "explicit" && fields.explicit ? t(`releases.sheet.explicit.${fields.explicit}`) : (fields[f.key] ?? "")}`)
+    .join("\n");
+
   return (
     <div>
-      <div className="mb-3 flex items-center gap-2 text-[12.5px]">
-        {missing > 0 ? (
-          <span className="badge bg-accent-2/15 text-accent-2">{t("releases.note.missing", { count: missing })}</span>
-        ) : (
-          <span className="badge bg-ok/15 text-ok">{t("releases.note.complete")}</span>
-        )}
-        <span className="text-fg-subtle">{t("releases.meta_hint")}</span>
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px]">
+        {wrong > 0 && <span className="badge bg-danger/15 text-danger">{t("releases.note.wrong", { count: wrong })}</span>}
+        {missing > 0 && <span className="badge bg-accent-2/15 text-accent-2">{t("releases.note.missing", { count: missing })}</span>}
+        {missing === 0 && wrong === 0 && <span className="badge bg-ok/15 text-ok">{t("releases.note.complete")}</span>}
         <span className="flex-1" />
+        <button className="btn-ghost h-8 px-3" onClick={fill} title={t("releases.sheet.usual_hint")}>
+          <RefreshCw size={13} /> {t("releases.sheet.usual")}
+        </button>
         <button className="btn-outline h-8 px-3" onClick={() => navigator.clipboard.writeText(sheet).then(() => toast(t("releases.copied"), "ok"))}>
           <ClipboardCopy size={13} /> {t("releases.copy_sheet")}
         </button>
+        <button className="btn-outline h-8 px-3" onClick={() => openExt(CENTRAL)}>
+          <ExternalLink size={13} /> Central
+        </button>
       </div>
-      <div className="grid grid-cols-2 gap-3">
-        {META_FIELDS.map((f) => {
-          const empty = f.required && !(fields[f.key] ?? "").trim();
-          return (
-            <label key={f.key} className={clsx("block", f.wide && "col-span-2")}>
-              <span className={clsx("label", empty && "text-accent-2")}>
-                {t(`releases.meta.${f.key}`)}
-                {f.required ? "" : ` (${t("releases.optional")})`}
-              </span>
-              <input
-                className={clsx("input", empty && "border-accent-2/60")}
-                type={f.key === "release_date" ? "date" : "text"}
-                value={fields[f.key] ?? ""}
-                onChange={(e) => setFields({ ...fields, [f.key]: e.target.value })}
-                onBlur={() => fields[f.key] !== (card.data.fields?.[f.key] ?? "") && save(fields)}
-              />
-            </label>
-          );
-        })}
-      </div>
+      <div className="mb-4 text-[12.5px] text-fg-subtle">{t("releases.meta_hint")}</div>
+
+      {SHEET_GROUPS.map((group) => (
+        <div key={group} className="mb-5">
+          <div className="eyebrow mb-2 border-b border-border pb-1.5">{t(`releases.sheet.group.${group}`)}</div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-3">
+            {SHEET.filter((f) => f.group === group).map((f) => {
+              const value = fields[f.key] ?? "";
+              const need = required.includes(f.key);
+              const empty = need && !value.trim();
+              const mine = issues.filter((i) => i.field === f.key && i.code !== "missing");
+              const bad = mine.some((i) => i.level >= 2);
+              const cls = clsx("input", empty && "border-accent-2/60", bad && "border-danger/60");
+              const help = t(`releases.meta_help.${f.key}`, { defaultValue: "" });
+              const change = (v: string) => setFields({ ...fields, [f.key]: v });
+              return (
+                <div key={f.key} className={clsx(f.wide && "col-span-2")}>
+                  <span className={clsx("label", empty && "text-accent-2", bad && "text-danger")}>
+                    {label(f.key)}
+                    {need ? "" : ` (${t("releases.optional")})`}
+                  </span>
+                  {f.kind === "file" ? (
+                    <div className={clsx(cls, "flex h-auto items-center gap-2 py-1.5")}>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm">{value ? value.split("/").pop() : t("releases.sheet.no_file")}</span>
+                        {value && <span className="block truncate text-[11.5px] text-fg-subtle">{fileSummary(fields[f.key === "audio_file" ? "audio_info" : "cover_info"], t) || t("releases.sheet.unread")}</span>}
+                      </span>
+                      <button className="btn-ghost h-7 shrink-0 px-2.5" onClick={() => pick(f.key)}>
+                        {value ? t("releases.sheet.change") : t("releases.sheet.choose")}
+                      </button>
+                      {value && (
+                        <button
+                          className="shrink-0 text-fg-faint hover:text-danger"
+                          aria-label={t("releases.delete")}
+                          onClick={() => save({ ...fields, [f.key]: "", [f.key === "audio_file" ? "audio_info" : "cover_info"]: "" })}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                  ) : f.kind === "area" ? (
+                    <textarea className={clsx(cls, "min-h-[70px]")} value={value} onChange={(e) => change(e.target.value)} onBlur={() => commit(f.key)} />
+                  ) : f.kind === "explicit" ? (
+                    <select className={cls} value={value} onChange={(e) => save({ ...fields, explicit: e.target.value })}>
+                      <option value="">{t("releases.sheet.choose_one")}</option>
+                      {["no", "explicit", "clean"].map((o) => (
+                        <option key={o} value={o}>
+                          {t(`releases.sheet.explicit.${o}`)}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="flex gap-2">
+                      <input
+                        className={cls}
+                        type={f.kind === "date" || f.kind === "locked" ? "date" : "text"}
+                        disabled={f.kind === "locked"}
+                        value={value}
+                        onChange={(e) => change(e.target.value)}
+                        onBlur={() => commit(f.key)}
+                      />
+                      {f.kind === "code" && value !== "auto" && (
+                        <button className="btn-ghost h-9 shrink-0 px-2.5 text-[11.5px]" onClick={() => save({ ...fields, [f.key]: "auto" })} title={t("releases.sheet.auto_hint")}>
+                          {t("releases.sheet.auto")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {mine.map((i) => (
+                    <div key={`${i.code}-${i.detail ?? ""}`} className={clsx("mt-1 text-[12px]", issueTone(i.level))}>
+                      {issueText(i, t)}
+                    </div>
+                  ))}
+                  {!mine.length && (f.kind === "code" && value === "auto" ? <div className="mt-1 text-[12px] text-fg-subtle">{t("releases.sheet.auto_hint")}</div> : help && <div className="mt-1 text-[12px] text-fg-faint">{help}</div>)}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

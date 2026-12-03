@@ -37,6 +37,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 pub mod insta;
+pub mod sheet;
 
 pub const EVENT: &str = "releases:progress";
 /// People looked up in one pass of the agent (two searches each at most).
@@ -115,9 +116,10 @@ pub const KINDS: &[&str] = &["mastering", "meta", "distri", "pitch", "dj", "play
 /// (kind, days from the release day, French title).
 const PLAN: &[(&str, i64, &str)] = &[
     ("mastering", -42, "Mastering"),
-    ("meta", -35, "Collecter les métadonnées"),
+    ("meta", -35, "Fiche distributeur"),
     ("distri", -28, "Upload au distributeur"),
-    ("pitch", -28, "Pitch éditorial Spotify"),
+    // (After the distributor: the release must be in Spotify for Artists first.)
+    ("pitch", -21, "Pitch éditorial Spotify"),
     ("dj", -21, "Campagne DJ"),
     ("playlists", -14, "Campagne playlists"),
     ("groover", -14, "Campagne Groover"),
@@ -134,26 +136,29 @@ fn steps(labels: &[&str]) -> Value {
 }
 
 /// What a new card starts with.
-fn default_data(kind: &str, r: &Release) -> Value {
+fn default_data(conn: &Connection, kind: &str, r: &Release) -> Value {
     match kind {
-        "meta" => json!({ "fields": {
-            "title": r.name, "artists": r.artist, "label": "insrt", "genre": r.genre,
-            "release_date": r.release_date.clone().unwrap_or_default(),
-        }}),
+        "meta" => json!({ "fields": sheet::starting_fields(conn, r) }),
         "mastering" => json!({ "checklist": steps(&[
             "Mix validé et exporté (WAV 24 bits, sans limiteur)",
             "Envoyé au mastering",
             "Master reçu et écouté sur plusieurs systèmes",
             "Master final rangé (WAV 16 bits 44,1 kHz et 24 bits)",
         ])}),
+        // The steps of a submission in Virgin's Central. `sheet::check` reads the
+        // step that starts with "Soumis" to know the submission left.
         "distri" => json!({ "checklist": steps(&[
-            "Métadonnées complètes (carte Métadonnées terminée)",
-            "Master WAV envoyé",
-            "Pochette 3000 x 3000 px envoyée",
-            "Date de sortie et plateformes réglées",
-            "Crédits et parts déclarés",
-            "Sortie acceptée par le distributeur",
-        ])}),
+            "Fiche distributeur complète et sans alerte",
+            "Produit créé dans Central (type Audio)",
+            "Métadonnées du produit et du morceau saisies",
+            "Artistes rattachés à leurs pages Spotify et Apple",
+            "Master chargé (WAV, AIFF ou FLAC, 16 ou 24 bits)",
+            "Pochette chargée (JPG ou TIFF carré, 3000 x 3000 px, RVB)",
+            "Territoires et plateformes vérifiés (onglet Restrictions)",
+            "Soumis pour revue (10 jours ouvrés avant la sortie au plus tard)",
+            "Approuvé et passé dans Releases (mail de notification reçu)",
+            "Livraisons vérifiées (Spotify, Beatport, Apple)",
+        ]), "url": "https://cms.ingrooves.com/cms/Submission" }),
         "pitch" => json!({ "checklist": steps(&[
             "Sortie visible dans Spotify for Artists",
             "Texte du pitch rédigé",
@@ -260,6 +265,10 @@ pub struct Board {
     pub cards: Vec<Card>,
     pub insta: insta::Status,
     pub sender: Option<String>,
+    /// What stands in the way of each release, worst first.
+    pub health: Vec<sheet::Health>,
+    /// The sheet fields the distributor requires.
+    pub sheet_required: &'static [&'static str],
     pub ai_ready: bool,
     pub search_ready: bool,
 }
@@ -475,10 +484,15 @@ pub fn releases_board(state: State<'_, AppState>) -> Result<Board, String> {
     let mut stmt = conn
         .prepare(&format!("SELECT {RELEASE_COLS} FROM releases ORDER BY COALESCE(release_date, '9999'), id"))
         .map_err(|e| e.to_string())?;
-    let releases = stmt.query_map([], release_from).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let releases: Vec<Release> = stmt.query_map([], release_from).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let cards = load_cards(&conn, None)?;
+    let today = chrono::Local::now().date_naive();
+    let health = releases.iter().map(|r| sheet::Health { release_id: r.id, issues: sheet::check(r, &cards, today) }).collect();
     Ok(Board {
         releases,
-        cards: load_cards(&conn, None)?,
+        cards,
+        health,
+        sheet_required: sheet::REQUIRED,
         insta: insta::status(&conn),
         sender: crate::commands::email::labels_sender_address(&conn),
         ai_ready: claude::client(&conn).is_some(),
@@ -509,13 +523,13 @@ fn save_release(conn: &Connection, release: &Release, name: &str, master: &str) 
     let artist = artists.join("\n");
     let clean = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if release.id > 0 {
-        let before = load_release(conn, release.id).map(|r| r.artist).unwrap_or_default();
+        let before = load_release(conn, release.id).map(|r| r.artists.join(", ")).unwrap_or_default();
         conn.execute(
             "UPDATE releases SET name = ?2, genre = ?3, master_state = ?4, artist = ?5, listen_url = ?6, notes = ?7 WHERE id = ?1",
             params![release.id, name, release.genre.trim(), master, artist, clean(&release.listen_url), clean(&release.notes)],
         )
         .map_err(|e| e.to_string())?;
-        sync_meta_artists(conn, release.id, &before, &credit(&artists));
+        sync_meta_artists(conn, release.id, &before, &artists.join(", "));
         Ok(release.id)
     } else {
         conn.execute(
@@ -530,18 +544,23 @@ fn save_release(conn: &Connection, release: &Release, name: &str, master: &str) 
 /// The metadata sheet follows the release's artists as long as nobody rewrote
 /// that field by hand.
 fn sync_meta_artists(conn: &Connection, release_id: i64, before: &str, now: &str) {
-    if before == now {
-        return;
+    if before != now {
+        set_sheet_field(conn, release_id, "artists", Some(before), now);
     }
+}
+
+/// Writes a field of the release's sheet. With `only_if`, a value typed by hand
+/// (anything else than `only_if` or nothing) is left alone.
+fn set_sheet_field(conn: &Connection, release_id: i64, key: &str, only_if: Option<&str>, now: &str) {
     let cards: Vec<(i64, String)> = conn
         .prepare("SELECT id, data FROM release_cards WHERE release_id = ?1 AND kind = 'meta'")
         .and_then(|mut st| st.query_map([release_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .unwrap_or_default();
     for (id, data) in cards {
         let Ok(mut v) = serde_json::from_str::<Value>(&data) else { continue };
-        let current = v["fields"]["artists"].as_str().unwrap_or("").trim().to_string();
-        if (current.is_empty() || current == before) && v["fields"].is_object() {
-            v["fields"]["artists"] = json!(now);
+        let current = v["fields"][key].as_str().unwrap_or("").trim().to_string();
+        if only_if.is_none_or(|before| current.is_empty() || current == before) && v["fields"].is_object() && current != now {
+            v["fields"][key] = json!(now);
             let _ = conn.execute("UPDATE release_cards SET data = ?2 WHERE id = ?1", params![id, v.to_string()]);
         }
     }
@@ -556,6 +575,7 @@ pub(crate) fn set_date(conn: &Connection, id: i64, date: &str, today: chrono::Na
     let before = r.release_date.as_deref().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
     conn.execute("UPDATE releases SET release_date = ?2 WHERE id = ?1", params![id, date]).map_err(|e| e.to_string())?;
     r.release_date = Some(date.to_string());
+    set_sheet_field(conn, id, "release_date", None, date);
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM release_cards WHERE release_id = ?1", [id], |x| x.get(0)).unwrap_or(0);
     if existing > 0 {
         if let Some(b) = before {
@@ -579,7 +599,7 @@ pub(crate) fn set_date(conn: &Connection, id: i64, date: &str, today: chrono::Na
         let due = (day + chrono::Duration::days(*offset)).max(if *offset < 0 { today.min(day) } else { day });
         conn.execute(
             "INSERT INTO release_cards (release_id, kind, title, due_date, pos, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, kind, title, due.format("%Y-%m-%d").to_string(), pos as i64, default_data(kind, &r).to_string()],
+            params![id, kind, title, due.format("%Y-%m-%d").to_string(), pos as i64, default_data(conn, kind, &r).to_string()],
         )
         .map_err(|e| e.to_string())?;
         if CAMPAIGN_KINDS.contains(kind) {
@@ -644,7 +664,7 @@ pub fn card_add(
     conn.execute(
         "INSERT INTO release_cards (release_id, kind, title, due_date, pos, data)
          VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(pos), 0) + 1 FROM release_cards WHERE release_id = ?1), ?5)",
-        params![release_id, kind, title, due_date, default_data(&kind, &r).to_string()],
+        params![release_id, kind, title, due_date, default_data(&conn, &kind, &r).to_string()],
     )
     .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
@@ -686,10 +706,27 @@ pub fn card_set_data(state: State<'_, AppState>, id: i64, data: Value, col: Opti
     }
     let conn = state.pool.get().map_err(|e| e.to_string())?;
     conn.execute("UPDATE release_cards SET data = ?2 WHERE id = ?1", params![id, data.to_string()]).map_err(|e| e.to_string())?;
+    if data["fields"].is_object() && conn.query_row("SELECT kind FROM release_cards WHERE id = ?1", [id], |r| r.get::<_, String>(0)).is_ok_and(|k| k == "meta") {
+        sheet::remember(&conn, &data["fields"]);
+    }
     if let Some(c) = col.filter(|c| ["todo", "doing", "waiting", "done"].contains(&c.as_str())) {
         conn.execute("UPDATE release_cards SET col = ?2 WHERE id = ?1", params![id, c]).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// The usual values of the label for the sheet of this release (label, rights
+/// lines, publisher, next catalogue number), to fill what is still empty.
+#[tauri::command(async)]
+pub fn sheet_defaults(state: State<'_, AppState>, release_id: i64) -> Result<Value, String> {
+    let conn = state.pool.get().map_err(|e| e.to_string())?;
+    Ok(sheet::starting_fields(&conn, &load_release(&conn, release_id)?))
+}
+
+/// Reads what a master or a cover is (format, resolution) from the file itself.
+#[tauri::command(async)]
+pub fn sheet_probe(path: String) -> Result<String, String> {
+    sheet::probe(std::path::Path::new(&path))
 }
 
 #[tauri::command(async)]
@@ -1456,7 +1493,7 @@ mod tests {
         let r = load_release(&c, id).unwrap();
         assert_eq!(r.artists, vec!["Piers", "Nome", "Lia Kay"]);
         assert_eq!(r.artist, "Piers, Nome & Lia Kay");
-        assert_eq!(meta(&c), "Piers, Nome & Lia Kay");
+        assert_eq!(meta(&c), "Piers, Nome, Lia Kay");
         assert!(artist_brief(&r).contains("comes from Piers"));
         // A sheet rewritten by hand is left alone.
         c.execute("UPDATE release_cards SET data = '{\"fields\":{\"artists\":\"Piers feat. Nome\"}}' WHERE release_id = ?1 AND kind = 'meta'", [id]).unwrap();

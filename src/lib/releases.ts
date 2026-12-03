@@ -92,6 +92,8 @@ export interface Board {
   cards: Card[];
   insta: InstaStatus;
   sender: string | null;
+  health: { release_id: number; issues: Issue[] }[];
+  sheet_required: string[];
   ai_ready: boolean;
   search_ready: boolean;
 }
@@ -136,25 +138,57 @@ export const instaQueue = (run: boolean) => invoke<void>("insta_queue", { run })
 export const instaTest = (handle: string) => invoke<void>("insta_test", { handle });
 export const instaSetCap = (cap: number) => invoke<void>("insta_set_cap", { cap });
 
-/// The metadata sheet a distributor asks for. `required` ones count as missing when empty.
-export const META_FIELDS: { key: string; required: boolean; wide?: boolean }[] = [
-  { key: "title", required: true },
-  { key: "version", required: false },
-  { key: "artists", required: true },
-  { key: "label", required: true },
-  { key: "genre", required: true },
-  { key: "release_date", required: true },
-  { key: "isrc", required: true },
-  { key: "upc", required: true },
-  { key: "bpm", required: false },
-  { key: "key", required: false },
-  { key: "duration", required: false },
-  { key: "language", required: true },
-  { key: "explicit", required: true },
-  { key: "writers", required: true, wide: true },
-  { key: "producers", required: false, wide: true },
-  { key: "publisher", required: false, wide: true },
-  { key: "artwork", required: true, wide: true },
+export const sheetDefaults = (releaseId: number) => invoke<Record<string, string>>("sheet_defaults", { releaseId });
+/** "wav|44100|24|2|366|pcm" or "jpeg|3000|3000|3", empty when the file is not recognised. */
+export const sheetProbe = (path: string) => invoke<string>("sheet_probe", { path });
+
+/// The sheet of Virgin Music Group's Central, field by field. Which ones are
+/// required and what is wrong with a value come from the backend
+/// (`Board.sheet_required`, `Board.health`, see commands/releases/sheet.rs).
+export type SheetGroup = "product" | "track" | "rights" | "files";
+export interface SheetField {
+  key: string;
+  group: SheetGroup;
+  kind?: "date" | "area" | "file" | "code" | "explicit" | "locked";
+  wide?: boolean;
+}
+export const SHEET_GROUPS: SheetGroup[] = ["product", "track", "rights", "files"];
+export const SHEET: SheetField[] = [
+  { key: "title", group: "product" },
+  { key: "version", group: "product" },
+  { key: "artists", group: "product", wide: true },
+  { key: "label", group: "product" },
+  { key: "catalog", group: "product" },
+  { key: "upc", group: "product", kind: "code" },
+  { key: "genre", group: "product" },
+  { key: "primary_language", group: "product" },
+  { key: "price_tier", group: "product" },
+  { key: "release_date", group: "product", kind: "locked" },
+  { key: "preorder_date", group: "product", kind: "date" },
+  { key: "c_line", group: "product" },
+  { key: "p_line", group: "product" },
+  { key: "isrc", group: "track", kind: "code" },
+  { key: "audio_language", group: "track" },
+  { key: "explicit", group: "track", kind: "explicit" },
+  { key: "preview_start", group: "track" },
+  { key: "lyrics", group: "track", kind: "area", wide: true },
+  { key: "writers", group: "rights", wide: true },
+  { key: "producers", group: "rights", wide: true },
+  { key: "publisher", group: "rights" },
+  { key: "pro", group: "rights" },
+  { key: "contributors", group: "rights", wide: true },
+  { key: "audio_file", group: "files", kind: "file", wide: true },
+  { key: "cover_file", group: "files", kind: "file", wide: true },
 ];
 
-export const metaMissing = (data: CardData) => META_FIELDS.filter((f) => f.required && !(data.fields?.[f.key] ?? "").trim()).length;
+export interface Issue {
+  code: string;
+  /** 3 the release date is at risk, 2 the distributor will reject it, 1 missing or late, 0 advice. */
+  level: 0 | 1 | 2 | 3;
+  field: string | null;
+  detail: string | null;
+  n: number | null;
+  date: string | null;
+}
+
+export const issuesOf = (b: Board, releaseId: number): Issue[] => b.health.find((h) => h.release_id === releaseId)?.issues ?? [];

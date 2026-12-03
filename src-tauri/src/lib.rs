@@ -239,6 +239,8 @@ pub fn run() {
             commands::releases::card_move,
             commands::releases::card_set_data,
             commands::releases::card_delete,
+            commands::releases::sheet_defaults,
+            commands::releases::sheet_probe,
             commands::releases::card_detail,
             commands::releases::target_save,
             commands::releases::targets_mark,
