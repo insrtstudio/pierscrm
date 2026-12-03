@@ -23,6 +23,7 @@ import {
   Search,
   Send,
   Trash2,
+  X,
 } from "lucide-react";
 import { EmptyState, ErrorState, Loader, PageHeader, TabbedPage } from "../components/Layout";
 import { Field, Modal, errorMessage, useConfirm, useToast } from "../components/ui";
@@ -544,16 +545,30 @@ function ReleaseModal({ release, t, onClose, onSaved }: { release: Release | nul
     name: release?.name ?? "",
     genre: release?.genre ?? "",
     master_state: release?.master_state ?? ("unmastered" as Release["master_state"]),
-    artist: release?.artist ?? "",
+    artists: release?.artists ?? [],
     listen_url: release?.listen_url ?? "",
     notes: release?.notes ?? "",
   });
   const [date, setDate] = useState(release?.release_date ?? "");
   const [busy, setBusy] = useState(false);
+  // The name being typed: it joins the list on Enter, on a comma, or on save.
+  const [typing, setTyping] = useState("");
+  const withTyped = (list: string[], text: string) => {
+    const out = [...list];
+    for (const raw of text.split(",")) {
+      const name = raw.trim().replace(/\s+/g, " ");
+      if (name && !out.some((a) => a.toLowerCase() === name.toLowerCase())) out.push(name);
+    }
+    return out;
+  };
+  const addTyped = () => {
+    setF((cur) => ({ ...cur, artists: withTyped(cur.artists, typing) }));
+    setTyping("");
+  };
   const save = async () => {
     setBusy(true);
     try {
-      const id = await releaseSave({ ...f, id: release?.id ?? 0 });
+      const id = await releaseSave({ ...f, artists: withTyped(f.artists, typing), id: release?.id ?? 0 });
       if (date && date !== release?.release_date) await releaseValidate(id, date);
       onSaved(id);
     } catch (e) {
@@ -578,10 +593,39 @@ function ReleaseModal({ release, t, onClose, onSaved }: { release: Release | nul
             </select>
           </Field>
         </div>
+        <Field label={t("releases.f.artists")}>
+          <div className="input flex h-auto flex-wrap items-center gap-1.5 py-1.5 focus-within:border-fg">
+            {f.artists.map((a) => (
+              <span key={a} className="inline-flex items-center gap-1 rounded bg-surface-2 px-2 py-0.5 text-[13px] text-fg">
+                {a}
+                <button
+                  type="button"
+                  className="text-fg-subtle hover:text-fg"
+                  aria-label={t("releases.f.artist_remove", { name: a })}
+                  onClick={() => setF({ ...f, artists: f.artists.filter((x) => x !== a) })}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+            <input
+              className="min-w-[120px] flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-fg-faint"
+              placeholder={f.artists.length ? t("releases.f.artist_add") : "Piers"}
+              value={typing}
+              onChange={(e) => (e.target.value.includes(",") ? (setF({ ...f, artists: withTyped(f.artists, e.target.value) }), setTyping("")) : setTyping(e.target.value))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && typing.trim()) {
+                  e.preventDefault();
+                  addTyped();
+                } else if (e.key === "Backspace" && !typing && f.artists.length) {
+                  setF({ ...f, artists: f.artists.slice(0, -1) });
+                }
+              }}
+            />
+          </div>
+          <div className="mt-1 text-[12px] text-fg-subtle">{t("releases.f.artists_hint")}</div>
+        </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label={t("releases.f.artist")}>
-            <input className="input" placeholder="Piers" value={f.artist} onChange={(e) => setF({ ...f, artist: e.target.value })} />
-          </Field>
           <Field label={release?.release_date ? t("releases.f.date") : t("releases.f.date_later")}>
             <input type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} />
           </Field>

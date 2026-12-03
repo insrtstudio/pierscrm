@@ -194,8 +194,12 @@ pub struct Release {
     pub genre: String,
     #[serde(default)]
     pub master_state: String,
+    /// The credit as it reads ("Piers", "Piers & Nome", "A, B & C"), built from `artists`.
     #[serde(default)]
     pub artist: String,
+    /// Everyone on the track, the label's own artist first.
+    #[serde(default)]
+    pub artists: Vec<String>,
     #[serde(default)]
     pub listen_url: Option<String>,
     #[serde(default)]
@@ -274,13 +278,47 @@ pub struct Progress {
     pub info: Option<String>,
 }
 
+/// The names of a track, trimmed, without blanks or doubles, in the order given.
+fn clean_artists<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !n.is_empty() && !out.iter().any(|o| o.to_lowercase() == n.to_lowercase()) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// How several artists are credited on one track: "A", "A & B", "A, B & C".
+fn credit(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} & {}", head.join(", "), last),
+    }
+}
+
+/// What the AI is told about who made the track.
+fn artist_brief(r: &Release) -> String {
+    if r.artists.len() > 1 {
+        format!("{} (a collaboration, the message comes from {}; name the other artists as they are written here)", r.artist, r.artists[0])
+    } else {
+        r.artist.clone()
+    }
+}
+
 fn release_from(row: &rusqlite::Row) -> rusqlite::Result<Release> {
+    // One name per line in the `artist` column.
+    let stored: String = row.get(4)?;
+    let artists = clean_artists(stored.lines());
     Ok(Release {
         id: row.get(0)?,
         name: row.get(1)?,
         genre: row.get(2)?,
         master_state: row.get(3)?,
-        artist: row.get(4)?,
+        artist: credit(&artists),
+        artists,
         listen_url: row.get(5)?,
         notes: row.get(6)?,
         release_date: row.get(7)?,
@@ -457,17 +495,27 @@ pub fn release_save(state: State<'_, AppState>, release: Release) -> Result<i64,
     }
     let master = if release.master_state == "master" { "master" } else { "unmastered" };
     let conn = state.pool.get().map_err(|e| e.to_string())?;
-    let artist = match release.artist.trim() {
-        "" => crate::commands::email::sole_artist(&conn).unwrap_or_default(),
-        a => a.to_string(),
-    };
+    save_release(&conn, &release, name, master)
+}
+
+fn save_release(conn: &Connection, release: &Release, name: &str, master: &str) -> Result<i64, String> {
+    let mut artists = clean_artists(release.artists.iter().map(String::as_str));
+    if artists.is_empty() {
+        artists = clean_artists(release.artist.lines());
+    }
+    if artists.is_empty() {
+        artists = crate::commands::email::sole_artist(conn).into_iter().collect();
+    }
+    let artist = artists.join("\n");
     let clean = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if release.id > 0 {
+        let before = load_release(conn, release.id).map(|r| r.artist).unwrap_or_default();
         conn.execute(
             "UPDATE releases SET name = ?2, genre = ?3, master_state = ?4, artist = ?5, listen_url = ?6, notes = ?7 WHERE id = ?1",
             params![release.id, name, release.genre.trim(), master, artist, clean(&release.listen_url), clean(&release.notes)],
         )
         .map_err(|e| e.to_string())?;
+        sync_meta_artists(conn, release.id, &before, &credit(&artists));
         Ok(release.id)
     } else {
         conn.execute(
@@ -476,6 +524,26 @@ pub fn release_save(state: State<'_, AppState>, release: Release) -> Result<i64,
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
+    }
+}
+
+/// The metadata sheet follows the release's artists as long as nobody rewrote
+/// that field by hand.
+fn sync_meta_artists(conn: &Connection, release_id: i64, before: &str, now: &str) {
+    if before == now {
+        return;
+    }
+    let cards: Vec<(i64, String)> = conn
+        .prepare("SELECT id, data FROM release_cards WHERE release_id = ?1 AND kind = 'meta'")
+        .and_then(|mut st| st.query_map([release_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    for (id, data) in cards {
+        let Ok(mut v) = serde_json::from_str::<Value>(&data) else { continue };
+        let current = v["fields"]["artists"].as_str().unwrap_or("").trim().to_string();
+        if (current.is_empty() || current == before) && v["fields"].is_object() {
+            v["fields"]["artists"] = json!(now);
+            let _ = conn.execute("UPDATE release_cards SET data = ?2 WHERE id = ?1", params![id, v.to_string()]);
+        }
     }
 }
 
@@ -906,7 +974,7 @@ pub fn card_write(state: State<'_, AppState>, id: i64) -> Result<String, String>
         user: format!(
             "Release: {}\nArtist: {}\nLabel: insrt\nGenre: {}\nRelease date: {}\nNotes from the artist: {}\nStep: {}",
             r.name,
-            r.artist,
+            artist_brief(&r),
             r.genre,
             r.release_date.clone().unwrap_or_default(),
             r.notes.clone().unwrap_or_else(|| "none".into()),
@@ -1283,7 +1351,7 @@ Answer with JSON only:\n\
                     t.name,
                     t.why.clone().unwrap_or_else(|| "nothing more".into()),
                     release.name,
-                    release.artist,
+                    artist_brief(&release),
                     release.genre,
                     if release.master_state == "master" { "mastered" } else { "not mastered yet" },
                     release.release_date.clone().unwrap_or_default(),
@@ -1367,6 +1435,36 @@ mod tests {
         let id2 = release(&c, "master");
         set_date(&c, id2, "2027-03-12", day("2026-11-23")).unwrap();
         assert!(dates(&c, id2).iter().all(|(k, _)| k != "mastering"));
+    }
+
+    #[test]
+    fn a_track_can_carry_several_artists() {
+        let c = testdb::conn();
+        let id = release(&c, "master");
+        set_date(&c, id, "2027-03-12", day("2026-11-23")).unwrap();
+        let meta = |c: &Connection| -> String {
+            let data: String = c.query_row("SELECT data FROM release_cards WHERE release_id = ?1 AND kind = 'meta'", [id], |r| r.get(0)).unwrap();
+            serde_json::from_str::<Value>(&data).unwrap()["fields"]["artists"].as_str().unwrap().to_string()
+        };
+        // A release saved before collaborations existed reads as one artist.
+        let mut r = load_release(&c, id).unwrap();
+        assert_eq!((r.artist.as_str(), r.artists.len()), ("Piers", 1));
+        assert_eq!(meta(&c), "Piers");
+        // Blanks and doubles are dropped, the order is kept, the sheet follows.
+        r.artists = vec!["Piers".into(), " Nome ".into(), "".into(), "piers".into(), "Lia  Kay".into()];
+        save_release(&c, &r, "Night Shift", "master").unwrap();
+        let r = load_release(&c, id).unwrap();
+        assert_eq!(r.artists, vec!["Piers", "Nome", "Lia Kay"]);
+        assert_eq!(r.artist, "Piers, Nome & Lia Kay");
+        assert_eq!(meta(&c), "Piers, Nome & Lia Kay");
+        assert!(artist_brief(&r).contains("comes from Piers"));
+        // A sheet rewritten by hand is left alone.
+        c.execute("UPDATE release_cards SET data = '{\"fields\":{\"artists\":\"Piers feat. Nome\"}}' WHERE release_id = ?1 AND kind = 'meta'", [id]).unwrap();
+        let mut two = r.clone();
+        two.artists = vec!["Piers".into(), "Nome".into()];
+        save_release(&c, &two, "Night Shift", "master").unwrap();
+        assert_eq!(load_release(&c, id).unwrap().artist, "Piers & Nome");
+        assert_eq!(meta(&c), "Piers feat. Nome");
     }
 
     #[test]

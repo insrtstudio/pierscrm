@@ -13,7 +13,10 @@ export interface Release {
   name: string;
   genre: string;
   master_state: "master" | "unmastered";
+  /** The credit as it reads: "Piers", "Piers & Nome". Built from `artists`. */
   artist: string;
+  /** Everyone on the track, the label's own artist first. */
+  artists: string[];
   listen_url: string | null;
   notes: string | null;
   release_date: string | null;
