@@ -16,6 +16,17 @@ fn setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
     crate::secrets::read_setting(conn, key).filter(|s| !s.trim().is_empty())
 }
 
+/// Base URL of the open-tracking pixel, or None when the pixel is off. Off
+/// unless `tracking_pixel` is "1": a remote image on a third-party host is a
+/// spam signal for a small sender, so the tracking server URL alone (still
+/// used to sync the opens of past mail) no longer puts a pixel in new mail.
+fn pixel_base(conn: &rusqlite::Connection) -> Option<String> {
+    if setting(conn, "tracking_pixel").as_deref() != Some("1") {
+        return None;
+    }
+    setting(conn, "tracking_base_url")
+}
+
 fn load_smtp(state: &AppState) -> Result<SmtpConfig, String> {
     load_smtp_from(&state.pool)
 }
@@ -628,7 +639,10 @@ pub(crate) fn send_personal(
         if let Some(reason) = outbox::suppression_reason(&conn, &addr) {
             return Err(format!("{} : adresse en liste de suppression ({})", addr, reason));
         }
-        setting(&conn, "tracking_base_url")
+        if let Some(why) = deliverability::verify::guard_new_address(&conn, &addr, chrono::Utc::now()) {
+            return Err(format!("{} : adresse invalide, non envoyé ({})", addr, why));
+        }
+        pixel_base(&conn)
     };
     let token = deliverability::new_token(None);
     let message_id = outbox::gen_message_id(&cfg.from_email);
@@ -900,7 +914,7 @@ fn send_one_full(
             }
             s
         });
-        (setting(&conn, "tracking_base_url"), signature, deliverability::unsubscribe_config(&conn))
+        (pixel_base(&conn), signature, deliverability::unsubscribe_config(&conn))
     };
     // Signed when insrt is configured: the token is also the one-click link's.
     let token = unsub.new_token();
@@ -1125,7 +1139,7 @@ fn send_bulk_blocking(
     let unsub = deliverability::unsubscribe_config(&conn);
     let mut throttled: Vec<String> = Vec::new();
     let mut stop_reason: Option<String> = None;
-    let tracking_base = setting(&conn, "tracking_base_url");
+    let tracking_base = pixel_base(&conn);
     let signature = load_signature(&conn);
     // Spacing between sends: spreading mail out is the single biggest lever
     // for staying out of spam. A bulk send the user started uses the shorter
@@ -1290,6 +1304,13 @@ fn send_bulk_blocking(
         if outbox::suppression_reason(&conn, &email).is_some() {
             skipped += 1;
             suppressed.push(email.clone());
+            emit(idx + 1, sent, failed, skipped, Some(email.clone()));
+            continue;
+        }
+        // A never-mailed address goes only once checked (booking@ reputation).
+        if let Some(why) = deliverability::verify::guard_bulk_address(&conn, &email, chrono::Utc::now()) {
+            skipped += 1;
+            errors.push(format!("{} : non envoyé, {}", email, why));
             emit(idx + 1, sent, failed, skipped, Some(email.clone()));
             continue;
         }

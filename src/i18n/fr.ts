@@ -1374,10 +1374,13 @@ export const fr = {
     tracking_s3:
       "Collez l'URL publique de ce serveur dans le champ ci-dessous, puis cliquez sur Enregistrer.",
     tracking_s4:
-      "C'est prêt : vos prochains emails partent avec le pixel. Dans Emails → Historique, cliquez sur « Synchroniser les ouvertures » pour voir qui a ouvert.",
+      "C'est prêt : cochez la case ci-dessous pour que les prochains emails partent avec le pixel. Dans Emails → Historique, cliquez sur « Synchroniser les ouvertures » pour voir qui a ouvert.",
     tracking_note:
       "Fiabilité : certains logiciels de mail bloquent les images distantes, un « non ouvert » peut donc aussi signifier « images bloquées ». C'est un indicateur, pas une preuve.",
     tracking_url: "URL publique de votre serveur de tracking",
+    tracking_pixel: "Mettre le pixel de suivi dans les nouveaux mails",
+    tracking_pixel_note:
+      "Désactivé par défaut : une image invisible hébergée ailleurs fait passer les mails en spam plus souvent. L'URL reste utilisée pour relever les ouvertures des mails déjà envoyés.",
     sig_section: "Signature email",
     sig_help: "Ajoutée automatiquement en bas de chaque email envoyé. Modifiable ici quand vous voulez.",
     sig_name: "Nom affiché",

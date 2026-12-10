@@ -166,6 +166,15 @@ pub const PROVIDERS: &[Provider] = &[
         dkim_howto: "Espace client OVHcloud : Web Cloud, Noms de domaine, votre domaine, onglet DKIM (ou Emails, Sécurité). Activez DKIM, OVH crée lui-même les enregistrements si la zone DNS est chez OVH.",
     },
     Provider {
+        key: "amen",
+        name: "Amen",
+        smtp: &["securemail.pro", "amen.fr", "amenworld"],
+        mx: &["securemail.pro"],
+        spf: &["spf.webapps.net"],
+        selectors: &["key-amfr001", "key-amfr002"],
+        dkim_howto: "Espace client Amen : Domaine, votre domaine, DNS. Les CNAME key-amfr001 et key-amfr002._domainkey vers securemail.pro sont ajoutés avec la boîte mail Amen ; s'ils manquent, demandez-les au support.",
+    },
+    Provider {
         key: "ionos",
         name: "IONOS",
         smtp: &["ionos.", "1and1", "1und1"],
@@ -753,6 +762,10 @@ mod tests {
         assert_eq!(detect_provider("ssl0.ovh.net", &[]).unwrap().key, "ovh");
         assert_eq!(detect_provider("mail.example.fr", &["insrt-fr.mail.protection.outlook.com".into()]).unwrap().key, "microsoft");
         assert!(detect_provider("mail.example.fr", &["mx.example.fr".into()]).is_none());
+        let amen = detect_provider("smtp.insrt.fr", &["mail-fr.securemail.pro.".into()]).unwrap();
+        assert_eq!(amen.key, "amen");
+        assert_eq!(selectors_for(Some(amen))[0], "key-amfr001");
+        assert_eq!(detect_provider("smtp-fr.securemail.pro", &[]).unwrap().key, "amen");
         let s = selectors_for(detect_provider("smtp.office365.com", &[]));
         assert_eq!(&s[..2], &["selector1", "selector2"]);
         assert_eq!(s.iter().filter(|x| **x == "selector1").count(), 1);

@@ -165,6 +165,15 @@ export function Settings() {
     if (trackingUrl != null) setTrackVal(trackingUrl);
   }, [trackingUrl]);
   const [trackSaved, setTrackSaved] = useState(false);
+  const { data: pixelRaw } = useQuery({
+    queryKey: ["setting", "tracking_pixel"],
+    queryFn: () => getSetting("tracking_pixel"),
+  });
+  const pixelOn = pixelRaw === "1";
+  const togglePixel = async (on: boolean) => {
+    await setSetting("tracking_pixel", on ? "1" : "0");
+    qc.invalidateQueries({ queryKey: ["setting", "tracking_pixel"] });
+  };
   const saveTracking = async () => {
     if (trackVal.trim() === (trackingUrl ?? "").trim()) return;
     await setSetting("tracking_base_url", trackVal.trim());
@@ -515,6 +524,16 @@ export function Settings() {
             </Field>
             {trackSaved && <Check size={16} className="mb-2.5 text-ok" />}
           </div>
+          <label className="mt-3 flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              className="accent-accent"
+              checked={pixelOn}
+              onChange={(e) => togglePixel(e.target.checked)}
+            />
+            {t("settings.tracking_pixel")}
+          </label>
+          <p className="mt-1 text-2xs text-fg-faint">{t("settings.tracking_pixel_note")}</p>
           <p className="mt-3 text-2xs text-fg-faint">{t("settings.tracking_note")}</p>
         </div>
             </>,

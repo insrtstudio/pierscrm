@@ -1373,10 +1373,13 @@ export const en = {
       "Deploy it on your domain over HTTPS — e.g. https://track.insrt.fr. tracking-server/README.md has the exact commands (Caddy, Cloudflare Tunnel or nginx).",
     tracking_s3: "Paste that server's public URL in the field below, then click Save.",
     tracking_s4:
-      "Done: your next emails go out with the pixel. In Emails → History, click “Sync opens” to see who opened.",
+      "Done: tick the box below so your next emails go out with the pixel. In Emails → History, click “Sync opens” to see who opened.",
     tracking_note:
       "Best-effort: some mail clients block remote images, so “not opened” can also mean “images blocked”. It's an indicator, not proof.",
     tracking_url: "Public URL of your tracking server",
+    tracking_pixel: "Put the tracking pixel in new emails",
+    tracking_pixel_note:
+      "Off by default: an invisible image hosted elsewhere sends mail to spam more often. The URL is still used to sync opens of mail already sent.",
     sig_section: "Email signature",
     sig_help: "Automatically added to the bottom of every email you send. Edit it here anytime.",
     sig_name: "Display name",

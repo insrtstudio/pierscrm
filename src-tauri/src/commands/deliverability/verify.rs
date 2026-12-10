@@ -474,6 +474,47 @@ pub fn guard_new_address(conn: &Connection, addr: &str, now: DateTime<Utc>) -> O
     Some(v.reason)
 }
 
+/// A cold bulk send, stricter than `guard_new_address`: once the service is
+/// set, a never-mailed address goes only when the service said it exists.
+/// Catch-all and unsettled addresses bounced at about 5 % in the autumn of
+/// 2026, which is what sent mail from insrt.fr to spam. Some(reason) when it
+/// must not go.
+pub fn cold_refusal(v: &Verdict, service_set: bool) -> Option<String> {
+    match v.status {
+        Status::Valid => None,
+        Status::Invalid => Some(format!("adresse invalide ({})", v.reason)),
+        Status::Risky if service_set => Some(format!("adresse non vérifiable, pas envoyée en masse ({})", v.reason)),
+        Status::Unknown if service_set => Some(format!("adresse pas encore vérifiée ({})", v.reason)),
+        // Without a service only the local layer exists: unknown goes.
+        Status::Risky | Status::Unknown => None,
+    }
+}
+
+/// `cold_refusal` for one address of a bulk send. An invalid address is
+/// suppressed like in `guard_new_address`; a risky or unverified one is only
+/// skipped, it can still be written to by hand.
+pub fn guard_bulk_address(conn: &Connection, addr: &str, now: DateTime<Utc>) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let mailed: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM emails WHERE lower(trim(to_addr)) = ?1 AND status = 'sent')", params![norm(addr)], |r| {
+            r.get(0)
+        })
+        .unwrap_or(false);
+    if mailed {
+        return None;
+    }
+    let resolver = super::dns::DohResolver::new().ok()?;
+    let svc = service(conn);
+    let v = verdict_for(conn, addr, &resolver, svc.as_deref(), now);
+    let refusal = cold_refusal(&v, svc.is_some());
+    if v.status == Status::Invalid {
+        crate::commands::outbox::suppress(conn, addr, "invalid", Some(&format!("{} : {}", INVALID_NOTE, v.reason)));
+    }
+    refusal
+}
+
 /// Collectives refill: whether an address may be added to a campaign. An
 /// invalid one is suppressed so it is never picked again.
 pub fn pick_ok(conn: &Connection, addr: &str, now: DateTime<Utc>) -> bool {
@@ -548,6 +589,19 @@ pub fn stats(conn: &Connection) -> CheckStats {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn cold_bulk_needs_a_verified_mailbox() {
+        let v = |status, source| Verdict { status, reason: "r".into(), source };
+        assert_eq!(cold_refusal(&v(Status::Valid, "service"), true), None);
+        assert!(cold_refusal(&v(Status::Invalid, "local"), false).is_some());
+        assert!(cold_refusal(&v(Status::Risky, "service"), true).is_some());
+        assert!(cold_refusal(&v(Status::Unknown, "service"), true).is_some());
+        assert!(cold_refusal(&v(Status::Unknown, "local"), true).is_some());
+        // No service: nothing more can be known, unknown and risky go.
+        assert_eq!(cold_refusal(&v(Status::Unknown, "local"), false), None);
+        assert_eq!(cold_refusal(&v(Status::Risky, "local"), false), None);
+    }
 
     struct Dns(HashMap<(String, bool), Result<Vec<String>, String>>);
     impl Resolver for Dns {
