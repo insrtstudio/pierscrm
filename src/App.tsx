@@ -26,6 +26,7 @@ const ResidencyPage = lazy(() =>
 );
 const JobsSection = lazy(() => import("./pages/Jobs").then((m) => ({ default: m.JobsSection })));
 const ReleasesSection = lazy(() => import("./pages/Releases").then((m) => ({ default: m.ReleasesSection })));
+const TrialReelsPage = lazy(() => import("./pages/TrialReels").then((m) => ({ default: m.TrialReelsPage })));
 const LabelsSection = lazy(() => import("./pages/Labels").then((m) => ({ default: m.LabelsSection })));
 const LabelDemoPage = lazy(() => import("./pages/Labels").then((m) => ({ default: m.LabelDemoPage })));
 const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
@@ -88,6 +89,7 @@ export function App() {
           <Route path="labels" element={page(<LabelsSection />)} />
           <Route path="labels/:id" element={page(<LabelDemoPage />)} />
           <Route path="releases" element={page(<ReleasesSection />)} />
+          <Route path="reels" element={page(<TrialReelsPage />)} />
           <Route path="jobs" element={page(<JobsSection />)} />
           <Route path="artists" element={page(<ArtistsSection />)} />
           <Route path="artists/:id" element={page(<ArtistDetail />)} />

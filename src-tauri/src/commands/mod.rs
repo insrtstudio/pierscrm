@@ -44,3 +44,4 @@ pub mod autonomy;
 pub mod deliverability;
 pub mod org_type;
 pub mod social;
+pub mod trial_reels;

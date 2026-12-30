@@ -12,6 +12,10 @@
 //! - `GET  {base}/api/crm/v1/unsubscribes?since=<ISO>` -> `{"unsubscribes":[{token,source,at}], "next": ISO}`
 //!   (one-click unsubscribes recorded on `{base}/u/<token>`, see crate::commands::deliverability)
 //!
+//! - `POST {base}/api/crm/v1/reel-uploads` `{extension}` -> `{key, uploadUrl, uploadHeaders, videoUrl, expiresAt}`
+//!   and `DELETE {base}/api/crm/v1/reel-uploads?key=<key>` (a short-lived home for a video Instagram
+//!   has to fetch, see crate::commands::trial_reels)
+//!
 //! `Authorization: Bearer <insrt_api_token>` (a secret, see crate::secrets).
 //! The HTTP side sits behind the `Insrt` trait so tests run on fixtures.
 
@@ -143,6 +147,17 @@ pub struct UnsubscribePage {
     pub next: Option<String>,
 }
 
+/// Where to PUT a video and the URL Instagram reads it from (`POST reel-uploads`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReelSlot {
+    pub key: String,
+    pub upload_url: String,
+    #[serde(default)]
+    pub upload_headers: std::collections::BTreeMap<String, String>,
+    pub video_url: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Recipient {
     pub name: String,
@@ -176,6 +191,16 @@ pub trait Insrt: Send + Sync {
     fn unsubscribes(&self, since: &str) -> Result<UnsubscribePage, String> {
         let _ = since;
         Err("insrt: désinscriptions indisponibles.".into())
+    }
+    /// A short-lived place for one video (`mp4` or `mov`). Defaulted like `push_gig`.
+    fn reel_slot(&self, extension: &str) -> Result<ReelSlot, String> {
+        let _ = extension;
+        Err("insrt: dépôt de vidéo indisponible.".into())
+    }
+    /// Remove a video left by `reel_slot`. Defaulted like `push_gig`.
+    fn reel_delete(&self, key: &str) -> Result<(), String> {
+        let _ = key;
+        Err("insrt: dépôt de vidéo indisponible.".into())
     }
 }
 
@@ -346,6 +371,27 @@ impl Insrt for HttpInsrt {
             .send()
             .map_err(|e| format!("insrt: {}", e))?;
         parse_unsubscribes(&Self::check(resp)?)
+    }
+
+    fn reel_slot(&self, extension: &str) -> Result<ReelSlot, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/crm/v1/reel-uploads", self.base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "extension": extension }))
+            .send()
+            .map_err(|e| format!("insrt: {}", e))?;
+        serde_json::from_str(&Self::check(resp)?).map_err(|e| format!("insrt: réponse illisible ({})", e))
+    }
+
+    fn reel_delete(&self, key: &str) -> Result<(), String> {
+        let resp = self
+            .http
+            .delete(self.url("/api/crm/v1/reel-uploads", &[("key", key)])?)
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| format!("insrt: {}", e))?;
+        Self::check(resp).map(|_| ())
     }
 }
 

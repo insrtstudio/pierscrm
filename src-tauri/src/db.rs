@@ -832,6 +832,8 @@ fn migrate(conn: &rusqlite::Connection) -> Result<(), String> {
     crate::commands::releases::migrate(conn);
     // Contacts of campaigns deleted before a deletion released them, once.
     crate::commands::residency::stop::migrate(conn);
+    // Trial reels published through the Instagram API. Additive.
+    crate::commands::trial_reels::migrate(conn);
 
     Ok(())
 }

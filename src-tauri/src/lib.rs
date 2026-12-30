@@ -86,6 +86,7 @@ pub fn run() {
             let pool_for_residency = pool.clone();
             let pool_for_autosend = pool.clone();
             let pool_for_jobs = pool.clone();
+            let pool_for_trials = pool.clone();
             app.manage(AppState {
                 pool,
                 cancels: Arc::new(Mutex::new(HashSet::new())),
@@ -99,6 +100,8 @@ pub fn run() {
             commands::autonomy::start(pool_for_autosend);
             // Job search: one pass a day, prepares applications, never sends.
             commands::jobs::daily::start(pool_for_jobs, app.handle().clone());
+            // Trial reels: publishes the reels whose time has come (commands/trial_reels.rs).
+            commands::trial_reels::start(pool_for_trials, app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -110,6 +113,16 @@ pub fn run() {
             commands::social::social_dm_queue,
             commands::deliverability::verify::email_check_stats,
             commands::org_type::vi_set_promoter_type,
+            // trial reels
+            commands::trial_reels::trial_overview,
+            commands::trial_reels::trial_connect,
+            commands::trial_reels::trial_disconnect,
+            commands::trial_reels::trial_save_settings,
+            commands::trial_reels::trial_add,
+            commands::trial_reels::trial_update,
+            commands::trial_reels::trial_replan,
+            commands::trial_reels::trial_delete,
+            commands::trial_reels::trial_publish_now,
             // artists
             commands::artists::list_artists,
             commands::artists::get_artist,

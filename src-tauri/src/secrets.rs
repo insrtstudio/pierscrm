@@ -44,6 +44,8 @@ pub const SECRET_KEYS: &[&str] = &[
     "email_verifier_key",
     // Job search (commands/jobs): the user's Adzuna developer key.
     "adzuna_app_key",
+    // Trial reels (commands/trial_reels.rs): the Instagram API token.
+    "ig_access_token",
 ];
 
 /// Vault key of the SMTP password (stored inside the `smtp` JSON setting before).
