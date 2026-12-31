@@ -45,7 +45,9 @@ const DEFAULT_LATE_HOURS: i64 = 6;
 const MAX_ATTEMPTS: i64 = 3;
 const MAX_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_CAPTION: usize = 2200;
-const API: &str = "https://graph.instagram.com/v27.0";
+// New Meta apps only get the "unified login" setup: its token is a system
+// user token, used on graph.facebook.com, that does not expire.
+const API: &str = "https://graph.facebook.com/v27.0";
 
 pub fn migrate(conn: &Connection) {
     let _ = conn.execute(
@@ -115,8 +117,6 @@ pub trait Instagram: Send + Sync {
     /// Publish a finished container; returns the media id.
     fn publish(&self, user_id: &str, container_id: &str) -> Result<String, Fail>;
     fn permalink(&self, media_id: &str) -> Option<String>;
-    /// Extend the token; returns the new one and its lifetime in seconds.
-    fn refresh(&self) -> Result<(String, i64), Fail>;
 }
 
 /// Sends a local file to the place insrt handed out.
@@ -153,6 +153,20 @@ pub fn read_answer(status: u16, body: &str, field: &str) -> Result<String, Fail>
     }
 }
 
+/// The first Instagram account the token opens, out of the list Meta returns.
+pub fn first_account(status: u16, body: &str) -> Result<Account, Fail> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    match v.get("data").and_then(|d| d.as_array()).map(|a| a.first()) {
+        Some(Some(acc)) => {
+            let one = acc.to_string();
+            Ok(Account { user_id: read_answer(200, &one, "id")?, username: read_answer(200, &one, "username")? })
+        }
+        Some(None) => Err(Fail::Stop("Ce jeton n'ouvre aucun compte Instagram : génère-le depuis le compte ajouté dans l'appli Meta.".into())),
+        // An error or an unexpected answer: said in Instagram's own words.
+        None => read_answer(status, body, "data").map(|_| unreachable!()),
+    }
+}
+
 pub struct HttpInstagram {
     token: String,
     http: reqwest::blocking::Client,
@@ -183,8 +197,10 @@ impl HttpInstagram {
 
 impl Instagram for HttpInstagram {
     fn me(&self) -> Result<Account, Fail> {
-        let (status, body) = self.get("me", "user_id,username")?;
-        Ok(Account { user_id: read_answer(status, &body, "user_id")?, username: read_answer(status, &body, "username")? })
+        // With this token `/me` is the system user, not the Instagram account:
+        // the accounts shared with the app are listed apart.
+        let (status, body) = self.get("me/assigned_instagram_accounts", "id,username")?;
+        first_account(status, &body)
     }
 
     fn create_trial(&self, user_id: &str, video_url: &str, caption: &str, auto_graduate: bool) -> Result<String, Fail> {
@@ -208,18 +224,6 @@ impl Instagram for HttpInstagram {
     fn permalink(&self, media_id: &str) -> Option<String> {
         let (status, body) = self.get(media_id, "permalink").ok()?;
         read_answer(status, &body, "permalink").ok()
-    }
-
-    fn refresh(&self) -> Result<(String, i64), Fail> {
-        let url = reqwest::Url::parse_with_params(
-            "https://graph.instagram.com/refresh_access_token",
-            &[("grant_type", "ig_refresh_token"), ("access_token", self.token.as_str())],
-        )
-        .map_err(|_| Fail::Stop("Instagram : adresse invalide".into()))?;
-        let (status, body) = Self::answer(self.http.get(url).send())?;
-        let token = read_answer(status, &body, "access_token")?;
-        let secs = read_answer(status, &body, "expires_in").ok().and_then(|s| s.parse().ok()).unwrap_or(60 * 24 * 3600);
-        Ok((token, secs))
     }
 }
 
@@ -522,20 +526,6 @@ pub fn tick_with(conn: &Connection, ig: &dyn Instagram, site: &dyn Insrt, up: &d
     out
 }
 
-/// Keep the 60-day token alive: extended once a week (Instagram accepts it
-/// from the second day on).
-pub fn refresh_token_if_due(conn: &Connection, ig: &dyn Instagram, now: NaiveDateTime) {
-    let last = setting(conn, "ig_token_refreshed_at").and_then(|s| NaiveDateTime::parse_from_str(&s, STAMP).ok());
-    if last.is_some_and(|l| now - l < chrono::Duration::days(7)) {
-        return;
-    }
-    if let Ok((token, secs)) = ig.refresh() {
-        put_setting(conn, "ig_access_token", &token);
-        put_setting(conn, "ig_token_expires_at", &(now + chrono::Duration::seconds(secs)).format(STAMP).to_string());
-        put_setting(conn, "ig_token_refreshed_at", &now.format(STAMP).to_string());
-    }
-}
-
 fn instagram(conn: &Connection) -> Option<HttpInstagram> {
     setting(conn, "ig_access_token").map(|t| HttpInstagram::new(&t))
 }
@@ -580,7 +570,6 @@ pub fn start(pool: DbPool, app: AppHandle) {
                     let on = setting(&conn, "trial_enabled").as_deref() != Some("0");
                     if let (true, Some(ig), Some(site)) = (on, instagram(&conn), insrt::client(&conn)) {
                         let now = now_local();
-                        refresh_token_if_due(&conn, &ig, now);
                         let pause = |d: Duration| std::thread::sleep(d);
                         let outcomes = tick_with(&conn, &ig, site.as_ref(), &HttpUpload, now, &pause);
                         notify(&app, &outcomes);
@@ -675,14 +664,14 @@ pub fn trial_overview(state: State<'_, AppState>) -> Result<TrialOverview, Strin
 }
 
 /// Check a token against Instagram and keep it with the account it opens.
-pub fn connect_with(conn: &Connection, ig: &dyn Instagram, token: &str, now: NaiveDateTime) -> Result<Account, String> {
+pub fn connect_with(conn: &Connection, ig: &dyn Instagram, token: &str) -> Result<Account, String> {
     let acc = ig.me().map_err(|f| f.text().to_string())?;
     crate::secrets::write_setting(conn, "ig_access_token", token.trim())?;
     put_setting(conn, "ig_user_id", &acc.user_id);
     put_setting(conn, "ig_username", &acc.username);
-    // A token made in Meta's dashboard lives 60 days; the weekly refresh starts tomorrow.
-    put_setting(conn, "ig_token_expires_at", &(now + chrono::Duration::days(60)).format(STAMP).to_string());
-    put_setting(conn, "ig_token_refreshed_at", &(now - chrono::Duration::days(6)).format(STAMP).to_string());
+    // This token does not expire: drop what an earlier version kept about it.
+    put_setting(conn, "ig_token_expires_at", "");
+    put_setting(conn, "ig_token_refreshed_at", "");
     Ok(acc)
 }
 
@@ -693,7 +682,7 @@ pub fn trial_connect(state: State<'_, AppState>, token: String) -> Result<TrialO
         return Err("Colle le jeton d'accès Instagram.".into());
     }
     let conn = state.pool.get().map_err(|e| e.to_string())?;
-    connect_with(&conn, &HttpInstagram::new(&token), &token, now_local())?;
+    connect_with(&conn, &HttpInstagram::new(&token), &token)?;
     Ok(overview(&conn, now_local()))
 }
 
@@ -869,9 +858,6 @@ mod tests {
         }
         fn permalink(&self, media: &str) -> Option<String> {
             Some(format!("https://www.instagram.com/reel/{}/", media))
-        }
-        fn refresh(&self) -> Result<(String, i64), Fail> {
-            Ok(("new-token".into(), 5_184_000))
         }
     }
 
@@ -1052,19 +1038,21 @@ mod tests {
     }
 
     #[test]
-    fn connecting_keeps_the_account_and_the_token_is_extended_weekly() {
+    fn connecting_keeps_the_account_the_token_opens() {
         let c = setup();
         let ig = FakeIg::default();
-        let acc = connect_with(&c, &ig, "tok", at("2027-01-01 10:00")).unwrap();
+        let acc = connect_with(&c, &ig, "tok").unwrap();
         assert_eq!(acc.username, "madebypiers");
         let o = overview(&c, at("2027-01-01 10:00"));
         assert!(o.connected);
-        assert_eq!(o.token_expires_at.as_deref(), Some("2027-03-02 10:00"));
-        // Too early the same day, due the next one.
-        refresh_token_if_due(&c, &ig, at("2027-01-01 20:00"));
-        assert_eq!(setting(&c, "ig_token_refreshed_at").as_deref(), Some("2026-12-26 10:00"));
-        refresh_token_if_due(&c, &ig, at("2027-01-02 11:00"));
-        assert_eq!(setting(&c, "ig_token_refreshed_at").as_deref(), Some("2027-01-02 11:00"));
-        assert_eq!(setting(&c, "ig_token_expires_at").as_deref(), Some("2027-03-03 11:00"));
+        assert_eq!(o.token_expires_at, None);
+    }
+
+    #[test]
+    fn the_account_is_read_from_the_list_meta_returns() {
+        let acc = first_account(200, r#"{"data":[{"id":"1784","username":"madebypiers"}],"paging":{}}"#).unwrap();
+        assert_eq!((acc.user_id.as_str(), acc.username.as_str()), ("1784", "madebypiers"));
+        assert!(matches!(first_account(200, r#"{"data":[]}"#), Err(Fail::Stop(m)) if m.contains("aucun compte")));
+        assert!(matches!(first_account(400, r#"{"error":{"message":"bad","code":190}}"#), Err(Fail::Stop(m)) if m.contains("jeton")));
     }
 }
